@@ -1,0 +1,16 @@
+name: EasyPay
+main: cn.nowserver.easypay.EasyPay
+version: '1.0.0'
+api-version: '1.21'
+depend: [PlayerPoints]
+commands:
+  recharge:
+    description: 为自己充值梦晶
+    aliases: [充值, chongzhi]
+    usage: /recharge <金额>
+    permission: easypay.recharge
+    permission-message: 你暂时没有充值权限。
+permissions:
+  easypay.recharge:
+    description: 仅允许在线玩家为自己充值梦晶
+    default: true
