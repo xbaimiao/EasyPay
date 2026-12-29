@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Logger;
 
 import static cn.nowserver.easypay.Recharge.State;
+import static cn.nowserver.easypay.RechargeService.Role;
 import static org.junit.jupiter.api.Assertions.*;
 
 /** 本地网关和独立内存库，不使用真实凭据、不出网。 */
@@ -168,16 +169,25 @@ class RechargeTest {
         final List<JsonObject> requests = new ArrayList<>();
         final List<UUID> grants = new ArrayList<>();
         final List<String> messages = new ArrayList<>();
+        final List<String> links = new ArrayList<>();
+        final List<UUID> online = new ArrayList<>();
+        Runnable beforeResponse = () -> {};
+        boolean leftBeforeSend;
         int status = 401;
         JsonElement result;
 
         RechargeService service(OrderStore store) {
+            return service(store, Role.HUB);
+        }
+
+        RechargeService service(OrderStore store, Role role) {
             var http = new OkHttpClient.Builder().addInterceptor(chain -> {
                 var req = chain.request();
                 assertEquals("POST", req.method());
                 var buf = new Buffer();
                 req.body().writeTo(buf);
                 requests.add(JsonParser.parseString(buf.readUtf8()).getAsJsonObject());
+                beforeResponse.run();
                 if (requests.getLast().has("orderIds")) assertEquals("/api/v1/orders/batch", req.url().encodedPath());
                 var envelope = new JsonObject();
                 envelope.addProperty("code", status == 200 ? "OK" : "UNAUTHORIZED");
@@ -186,11 +196,170 @@ class RechargeTest {
                         .body(ResponseBody.create(MediaType.get("application/json"), envelope.toString())).build();
             }).build();
             var sdk = new BaiPayClient(Recharge.ORIGIN, "app", "key", "test", http);
-            return new RechargeService(store, sdk, this, Logger.getAnonymousLogger(), now::get);
+            return new RechargeService(store, sdk, this, Logger.getAnonymousLogger(), role, now::get);
         }
 
-        public void message(UUID to, String text, String url) { messages.add(text); }
+        public void message(UUID to, String text, String url) {
+            messages.add(text);
+            if (url != null) links.add(url);
+        }
         public void grant(Recharge r) { grants.add(r.id()); }
+        public List<UUID> online() { return online; }
+        public void notice(UUID to, String text, long until, Runnable delivered) {
+            assertTrue(online.contains(to));
+            if (leftBeforeSend || now.get() >= until) return;
+            messages.add(text);
+            delivered.run();
+        }
+    }
+
+    @Test void onlyKnownRolesCanStart() {
+        assertThrows(IllegalArgumentException.class, () -> Role.parse(null));
+        for (var invalid : List.of("", "  ", "PROXY", "HUB-1"))
+            assertThrows(IllegalArgumentException.class, () -> Role.parse(invalid));
+        for (Role role : Role.values()) assertEquals(role, Role.parse(role.name()));
+    }
+
+    @Test void hubBindsFirstAndPlayerRecoversSameLinkOnOtherNodes() throws SQLException {
+        // 拦截家园发出的创建请求，在它返回前让主城使用原幂等键完成绑定。
+        var hub = new Gateway();
+        var background = hub.service(store);
+        var home = new Gateway();
+        var command = home.service(new OrderStore(db, "app", "home"), Role.HOME);
+        command.run();
+        home.status = hub.status = 200;
+        home.beforeResponse = () -> {
+            try {
+                var creating = store.due(State.CREATING, NOW, 1).getFirst();
+                home.result = hub.result = response(creating);
+                background.run();
+            } catch (SQLException e) {
+                throw new AssertionError(e);
+            }
+        };
+        assertTrue(command.submit(player, 1000, 100));
+        command.run();
+        assertEquals(List.of(LINK), home.links);
+        assertEquals(hub.requests, home.requests);
+        var order = store.due(State.PENDING, NOW, 1).getFirst();
+        for (var role : List.of(Role.RESOURCE, Role.DUNGEON)) {
+            var other = new Gateway();
+            var service = other.service(new OrderStore(db, "app", role.name()), role);
+            service.run();
+            other.status = 200;
+            other.result = response(order);
+            assertTrue(service.submit(player, 2000, 200));
+            service.run();
+            assertTrue(other.requests.isEmpty());
+            assertTrue(service.submit(player, 1000, 100));
+            service.run();
+            assertEquals(home.requests, other.requests);
+            assertEquals(List.of(LINK), other.links);
+            assertTrue(other.grants.isEmpty());
+        }
+        hub.result = GSON.toJsonTree(List.of(paid(order)));
+        background.run();
+        background.run();
+        assertEquals(List.of(order.id()), hub.grants);
+        sql("INSERT INTO point_ledger VALUES('" + player + "','" + order.id() + "',100)");
+        home.now.addAndGet(3000);
+        command.run();
+        assertEquals(1, store.due(State.CLAIMED, Long.MAX_VALUE, 10).size());
+        hub.now.addAndGet(3000);
+        background.run();
+        home.online.add(player);
+        for (int i = 0; i < 3; i++) {
+            home.now.addAndGet(3000);
+            command.run();
+            background.run();
+        }
+        assertEquals(1, home.messages.stream().filter(m -> m.contains("已到账 100 梦晶") && m.contains(MERCHANT)).count());
+        assertEquals(1, home.requests.size());
+        assertTrue(home.grants.isEmpty());
+        assertEquals(List.of(order.id()), hub.grants);
+        assertTrue(store.notices(List.of(player), Long.MAX_VALUE).isEmpty());
+    }
+
+    @Test void losingBindingRequiresMatchingNumbersAndPendingState() throws SQLException {
+        var r = store.reserve(player, 1000, 100, NOW);
+        var original = GSON.fromJson(response(r), CreatedOrder.class);
+        assertTrue(store.bind(r, original, NOW));
+        assertFalse(store.bind(r, original, NOW));
+        assertTrue(store.matchesPending(r, original));
+        for (var field : List.of("orderId", "merchantOrderNo")) {
+            var changed = response(r);
+            changed.addProperty(field, field.equals("orderId") ? "bp_" + "z".repeat(24) : "1790000000000-aaa111");
+            assertFalse(store.matchesPending(r, GSON.fromJson(changed, CreatedOrder.class)));
+        }
+        assertFalse(new OrderStore(db, "other", "home").matchesPending(r, original));
+        assertTrue(store.change(store.due(State.PENDING, NOW, 1).getFirst(), State.CLOSED, NOW, 0));
+        assertFalse(store.matchesPending(r, original));
+    }
+
+    @Test void noticeFollowsPlayerAndDoesNotTriggerAuditOrRetry() throws SQLException {
+        var r = pending();
+        assertTrue(store.change(r, State.CLOSED, NOW, 0));
+        store.reserve(UUID.randomUUID(), 1000, 100, NOW);
+        var home = new Gateway();
+        home.online.add(player);
+        home.leftBeforeSend = true;
+        home.service(store, Role.HOME).run();
+        assertTrue(home.messages.isEmpty());
+        var other = new Gateway();
+        var service = other.service(new OrderStore(db, "app", "resource"), Role.RESOURCE);
+        other.online.add(player);
+        service.run();
+        assertTrue(other.messages.isEmpty());
+        other.now.addAndGet(30_000);
+        other.online.clear();
+        other.online.add(UUID.randomUUID());
+        service.run();
+        assertTrue(other.messages.isEmpty());
+        other.online.add(player);
+        for (int i = 0; i < 2; i++) {
+            other.now.addAndGet(30_000);
+            service.run();
+        }
+        assertEquals(1, other.messages.size());
+        assertTrue(other.messages.getFirst().contains("关闭"));
+        assertTrue(home.requests.isEmpty() && other.requests.isEmpty());
+        assertTrue(home.grants.isEmpty() && other.grants.isEmpty());
+    }
+
+    @Test void reviewGoesOnlyToCurrentNodeAndDoesNotRepeatOnRecheck() throws SQLException {
+        var r = pending();
+        assertTrue(store.claim(r, GSON.fromJson(paid(r), Order.class), NOW));
+        var hub = new Gateway();
+        var background = hub.service(store);
+        var node = new Gateway();
+        node.online.add(player);
+        var commands = node.service(new OrderStore(db, "app", "dungeon"), Role.DUNGEON);
+        for (int i = 0; i < 3; i++) {
+            hub.now.addAndGet(60_000);
+            node.now.set(hub.now.get());
+            background.run();
+            commands.run();
+        }
+        assertEquals(1, node.messages.size());
+        assertTrue(node.messages.getFirst().contains("复核"));
+        assertTrue(hub.messages.isEmpty());
+        assertTrue(hub.grants.isEmpty() && node.grants.isEmpty());
+    }
+
+    @Test void reviewDoesNotRepeatOrConsumeNewerResult() throws SQLException {
+        var r = pending();
+        assertTrue(store.claim(r, GSON.fromJson(paid(r), Order.class), NOW));
+        assertTrue(store.overflow(r.id(), NOW));
+        var notice = store.notices(List.of(player), NOW).getFirst();
+        assertTrue(notice.overflow());
+        assertTrue(store.lease(notice.order(), NOW, NOW + 30_000));
+        assertFalse(store.lease(notice.order(), NOW, NOW + 30_000));
+        assertEquals(State.REVIEW, store.reconcile(notice.order(), NOW + 60_000));
+        assertTrue(store.notices(List.of(player), NOW).isEmpty());
+        sql("INSERT INTO point_ledger VALUES('" + player + "','" + r.id() + "',100)");
+        assertEquals(State.DELIVERED, store.reconcile(notice.order(), NOW + 120_000));
+        store.acknowledge(notice.order(), NOW + 30_000);
+        assertEquals(State.DELIVERED, store.notices(List.of(player), NOW + 120_000).getFirst().order().state());
     }
 
     @Test void batchOutagePreservesBothOrdersAndRecovers() throws SQLException {
@@ -219,6 +388,32 @@ class RechargeTest {
         service.run();
         assertEquals(2, gateway.grants.size());
         assertEquals(Set.of(first.id(), second.id()), Set.copyOf(gateway.grants));
+    }
+
+    @Test void homeOutageExplainsHowToRecoverAfterHubRetry() throws SQLException {
+        var home = new Gateway();
+        var commands = home.service(new OrderStore(db, "app", "home"), Role.HOME);
+        commands.run();
+        assertTrue(commands.submit(player, 1000, 100));
+        home.status = 503;
+        commands.run();
+        assertTrue(home.messages.getFirst().contains("稍后重新输入相同金额找回原链接"));
+        var original = store.due(State.CREATING, NOW + 3000, 1).getFirst();
+        var hub = new Gateway();
+        hub.now.addAndGet(3000);
+        hub.status = 200;
+        hub.result = response(original);
+        hub.service(store).run();
+        assertTrue(home.links.isEmpty());
+        home.now.addAndGet(5000);
+        commands.run();
+        home.status = 200;
+        home.result = response(original);
+        assertTrue(commands.submit(player, 1000, 100));
+        commands.run();
+        assertEquals(home.requests.getFirst(), hub.requests.getFirst());
+        assertEquals(home.requests.getFirst(), home.requests.getLast());
+        assertEquals(List.of(LINK), home.links);
     }
 
     @Test void authorizationOutagePausesNewOrdersAndReusesOriginalKey() throws SQLException {
@@ -281,10 +476,35 @@ class RechargeTest {
         assertEquals(2, gateway.requests.getLast().getAsJsonArray("orderIds").size());
         assertEquals(closed.id(), store.due(State.LATE_PAID, Long.MAX_VALUE, 1).getFirst().id());
         assertEquals(delivered.id(), store.due(State.REFUND_ALERT, Long.MAX_VALUE, 1).getFirst().id());
+        // 直接核对通知表，避免联表过滤掉失效记录而使测试误通过。
+        try (var c = db.getConnection(); var s = c.createStatement();
+             var rs = s.executeQuery("SELECT COUNT(*) FROM easypay_notice")) {
+            assertTrue(rs.next());
+            assertEquals(0, rs.getInt(1));
+        }
         assertEquals(active.id(), store.reserve(player, 10, 1, NOW).id());
         assertTrue(store.auditBatch(gateway.now.get() + OrderStore.AUDIT_INTERVAL).isEmpty());
         assertTrue(gateway.messages.isEmpty());
         assertTrue(gateway.grants.isEmpty());
+    }
+
+    @Test void auditMismatchOnlyRevokesTheHistoricalNotice() throws SQLException {
+        var closed = pending();
+        assertTrue(store.change(closed, State.CLOSED, NOW, 0));
+        var history = store.auditBatch(NOW).getFirst();
+        var active = anotherOrder("bp_" + "b".repeat(24), "1790000000000-bbb111");
+        assertTrue(store.change(active, State.MANUAL, 0, 0));
+        assertTrue(store.finishAudit(history, State.CLOSED, NOW));
+        assertEquals(2, store.notices(List.of(player), NOW).size());
+        assertTrue(store.finishAudit(history, State.AUDIT_MISMATCH, NOW + OrderStore.AUDIT_INTERVAL));
+        assertFalse(store.finishAudit(history, State.AUDIT_MISMATCH, NOW + OrderStore.AUDIT_INTERVAL));
+        assertEquals(active.id(), store.reserve(player, 10, 1, NOW).id());
+        try (var c = db.getConnection(); var s = c.createStatement();
+             var rs = s.executeQuery("SELECT order_id FROM easypay_notice")) {
+            assertTrue(rs.next());
+            assertEquals(active.id().toString(), rs.getString(1));
+            assertFalse(rs.next());
+        }
     }
 
     @Test void auditIsHourlyAndDoesNotExtendSevenDayWindow() throws SQLException {
@@ -365,6 +585,8 @@ class RechargeTest {
                 assertEquals(r.id(), current.id());
                 grants.incrementAndGet();
             }
+            public List<UUID> online() { return List.of(); }
+            public void notice(UUID to, String text, long until, Runnable delivered) { fail(); }
         };
         // 由真实 SDK 序列化并签名，只在传输边界截获请求。
         var http = new OkHttpClient.Builder().addInterceptor(chain -> {
@@ -388,7 +610,8 @@ class RechargeTest {
                     .body(ResponseBody.create(MediaType.get("application/json"), envelope.toString())).build();
         }).build();
         var sdk = new BaiPayClient(Recharge.ORIGIN, "app", "key", "test", http);
-        for (int i = 0; i < 4; i++) new RechargeService(store, sdk, game, Logger.getAnonymousLogger()).run();
+        for (int i = 0; i < 4; i++)
+            new RechargeService(store, sdk, game, Logger.getAnonymousLogger(), Role.HUB, System::currentTimeMillis).run();
         assertEquals(List.of(LINK), links);
         assertEquals(1, grants.get());
     }

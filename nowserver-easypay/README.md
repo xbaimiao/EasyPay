@@ -1,4 +1,4 @@
-# EasyPay 主城版
+# EasyPay 多节点充值
 
 本目录单独构建，使用 JDK 21 和内置 Gradle Wrapper。首次构建通过环境变量 `BAI_MAVEN_USER`、`BAI_MAVEN_PASSWORD` 或用户 Gradle 属性 `BaiUser`、`BaiPassword` 读取私服凭据。该凭据仅供构建时获取 BaiPay SDK 2.0.0。
 
@@ -6,9 +6,18 @@
 .\gradlew.bat --max-workers=1 test shadowJar
 ```
 
-将 `build/libs/EasyPay-nowserver.jar` 仅安装到主城，勿与另一份 EasyPay 同时启用。SDK、HTTP 客户端和 JDBC 组件随包提供，运行时需要 Paper、PlayerPoints 3.3.5、MySQL 中现有的点券审计表及触发器。插件启动时创建 InnoDB 表 `easypay_recharge`。节点需要提供 `MYSQL_HOST`、`MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_DB`、`NODE_ID`，可选 `MYSQL_PORT` 默认为 3306。按模板填写 `plugins/EasyPay/config.yml` 后重启，缺少凭据时不会受理。
+所有游戏节点安装同一份 `build/libs/EasyPay-nowserver.jar`，每服只启用一份 EasyPay。SDK、HTTP 客户端和 JDBC 组件随包提供，运行时需要 Paper、PlayerPoints 3.3.5、MySQL 中现有的点券审计表及触发器。各服使用同一数据库、BaiPay 应用和原有 `plugins/EasyPay/config.yml` 配置。插件启动时创建 InnoDB 表 `easypay_recharge` 和 `easypay_notice`，已有订单表无需改列。首次升级建议先更新主城，旧版不会为状态变动写入跨服通知。
 
-玩家可用 `/recharge 0.1`、`/充值 0.1` 或 `/chongzhi 0.1`。权限 `easypay.recharge` 默认开放，每人 5 秒限一次。重复输入同金额可找回未到期的收银台链接。实际可用渠道以托管页面为准。客户端断开后仍按原 UUID 处理，重新上线后可查梦晶余额。
+节点需要提供 `MYSQL_HOST`、`MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_DB`、`NODE_ID`、`NODE_ROLE`，可选 `MYSQL_PORT` 默认为 3306。缺少凭据、角色为空或不支持该角色时拒绝受理。
+
+- `HUB` 提供玩家命令，并负责恢复建单、批量查单、重试、梦晶发放、核账和历史巡检。至少需要一个主城在线，主城全部离线时后台处理暂停，恢复后从数据库接续。
+- `HOME`、`RESOURCE` 和 `DUNGEON` 仅处理本服玩家本人的建单、链接找回和通知，不执行后台订单任务或调用发点接口。
+
+玩家可用 `/recharge 0.1`、`/充值 0.1` 或 `/chongzhi 0.1`。权限 `easypay.recharge` 默认开放，每服每人 5 秒限一次。换服后输入相同金额可按原幂等键找回未到期的收银台链接。即使主城抢先绑定，也要核对本地订单、应用、玩家、面值、梦晶数、网关编号、商户订单号及待付状态才返回链接。实际可用渠道以托管页面为准。
+
+## 跨服通知
+
+到账、关单、复核及人工处理状态和待发通知一起提交，每单只保留最新待发结果。各服约每 3 秒按本机在线 UUID 分批查询，每批最多 100 名玩家、32 条通知。领取后在主线程复查本人在线状态，私聊发送成功后异步确认。换服或断线导致未发送的通知在 30 秒租约到期后可重领。若发送后、确认前停机或数据库断开，提示可能重复，通知流程没有发点权限。每分钟复核同一状态不会重复生成通知。
 
 ## 订单与核对
 

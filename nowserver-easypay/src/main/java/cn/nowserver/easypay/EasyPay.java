@@ -18,7 +18,7 @@ import java.io.File;
 import java.util.*;
 import java.util.concurrent.*;
 
-/** Paper 主城命令入口。主线程只做参数检查、通知和一次性 PlayerPoints 调用。 */
+/** 各游戏节点的命令入口。只有主城会初始化并调用 PlayerPoints 接口。 */
 public final class EasyPay extends JavaPlugin implements RechargeService.Game {
     private final Map<UUID, Long> cooldowns = new HashMap<>();
     private Recharge.Rates rates;
@@ -28,9 +28,11 @@ public final class EasyPay extends JavaPlugin implements RechargeService.Game {
     private HikariDataSource db;
     private OkHttpClient http;
     private volatile boolean running;
+    private volatile List<UUID> online = List.of();
 
     @Override public void onEnable() {
         try {
+            var role = RechargeService.Role.parse(System.getenv("NODE_ROLE"));
             saveDefaultConfig();
             // 显式加载配置，避免 YAML 解析错误时把含密钥的原行输出到日志。
             var cfg = new YamlConfiguration();
@@ -42,20 +44,25 @@ public final class EasyPay extends JavaPlugin implements RechargeService.Game {
             String secret = required(cfg.getString("baipay.api-secret"));
             if (app.length() > 100) throw new IllegalArgumentException();
             rates = new Recharge.Rates(number(cfg, "points-per-yuan"), number(cfg, "min-cents"), number(cfg, "max-cents"));
-            var plugin = Objects.requireNonNull(Bukkit.getPluginManager().getPlugin("PlayerPoints"));
-            points = new PointsGrant(plugin.getClass().getMethod("getAPI").invoke(plugin));
+            if (role == RechargeService.Role.HUB) {
+                var plugin = Objects.requireNonNull(Bukkit.getPluginManager().getPlugin("PlayerPoints"));
+                points = new PointsGrant(plugin.getClass().getMethod("getAPI").invoke(plugin));
+            }
             String node = required(System.getenv("NODE_ID"));
             if (node.length() > 64) throw new IllegalArgumentException();
             db = database();
             http = new OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
                     .callTimeout(12, TimeUnit.SECONDS).connectTimeout(4, TimeUnit.SECONDS).build();
             var client = new BaiPayClient(base, app, key, secret, http);
-            service = new RechargeService(new OrderStore(db, app, node), client, this, getLogger());
+            service = new RechargeService(new OrderStore(db, app, node), client, this, getLogger(), role, System::currentTimeMillis);
             worker = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("EasyPay-IO").factory());
             running = true;
+            // 只在主线程访问在线玩家，异步查询只持有不可变的 UUID 快照。
+            Bukkit.getScheduler().runTaskTimer(this, () ->
+                    online = Bukkit.getOnlinePlayers().stream().map(Player::getUniqueId).toList(), 1L, 60L);
             worker.scheduleWithFixedDelay(service, 0, 1, TimeUnit.SECONDS);
         } catch (Exception | LinkageError e) {
-            getLogger().severe("充值服务初始化失败，请检查应用配置、节点环境及 PlayerPoints 版本（"
+            getLogger().severe("充值服务初始化失败，请检查应用配置、NODE_ROLE、节点环境及 PlayerPoints 版本（"
                     + e.getClass().getSimpleName() + "）。");
             Bukkit.getPluginManager().disablePlugin(this);
         }
@@ -127,7 +134,7 @@ public final class EasyPay extends JavaPlugin implements RechargeService.Game {
         if (!running) return;
         Bukkit.getScheduler().runTask(this, () -> {
             Player online = Bukkit.getPlayer(player);
-            if (online == null) return;
+            if (online == null || !online.isOnline()) return;
             online.sendMessage(Component.text(text, NamedTextColor.GOLD));
             if (checkout != null) {
                 online.sendMessage(Component.text("【点击打开 BaiPay 收银台】", NamedTextColor.AQUA)
@@ -136,8 +143,23 @@ public final class EasyPay extends JavaPlugin implements RechargeService.Game {
         });
     }
 
-    @Override public void grant(Recharge r) {
+    @Override public List<UUID> online() {
+        return online;
+    }
+
+    @Override public void notice(UUID player, String text, long until, Runnable delivered) {
         if (!running) return;
+        Bukkit.getScheduler().runTask(this, () -> {
+            var recipient = Bukkit.getPlayer(player);
+            // 快照之后可能已换服。未投递的通知留给新节点再次领取。
+            if (recipient == null || !recipient.isOnline() || System.currentTimeMillis() >= until) return;
+            recipient.sendMessage(Component.text(text, NamedTextColor.GOLD));
+            worker.execute(delivered);
+        });
+    }
+
+    @Override public void grant(Recharge r) {
+        if (!running || points == null) return;
         Bukkit.getScheduler().runTask(this, () -> {
             // 原生 UUID 接口支持离线玩家。返回值和异常均不能证明是否入账，只等账本。
             switch (points.attempt(r)) {

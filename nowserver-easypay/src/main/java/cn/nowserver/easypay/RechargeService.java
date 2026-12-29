@@ -15,9 +15,21 @@ import static cn.nowserver.easypay.Recharge.State;
 
 /** 单个后台线程轮转创建、批量查单、查账。每轮限制创建数，避免网关变慢时堆积请求。 */
 final class RechargeService implements Runnable {
+    enum Role {
+        HUB, HOME, RESOURCE, DUNGEON;
+
+        // 必须显式提供集群角色，绝不默认启动主城任务。
+        static Role parse(String value) {
+            if (value == null) throw new IllegalArgumentException();
+            return valueOf(value.trim().toUpperCase(Locale.ROOT));
+        }
+    }
+
     interface Game {
         void message(UUID player, String text, String checkout);
         void grant(Recharge recharge);
+        List<UUID> online();
+        void notice(UUID player, String text, long until, Runnable delivered);
     }
 
     private record Request(UUID player, int cents, int points, long time) {}
@@ -27,22 +39,21 @@ final class RechargeService implements Runnable {
     private final Game game;
     private final Logger log;
     private final LongSupplier clock;
+    private final Role role;
     private boolean initialized;
     private volatile boolean ready;
     private long resumeAt;
     private long nextAudit;
     private long nextWarning;
+    private long nextNotice;
 
-    RechargeService(OrderStore store, BaiPayClient client, Game game, Logger log) {
-        this(store, client, game, log, System::currentTimeMillis);
-    }
-
-    RechargeService(OrderStore store, BaiPayClient client, Game game, Logger log, LongSupplier clock) {
+    RechargeService(OrderStore store, BaiPayClient client, Game game, Logger log, Role role, LongSupplier clock) {
         this.store = store;
         this.client = client;
         this.game = game;
         this.log = log;
         this.clock = clock;
+        this.role = Objects.requireNonNull(role);
     }
 
     boolean submit(UUID player, int cents, int points) {
@@ -54,21 +65,22 @@ final class RechargeService implements Runnable {
             if (!initialized) {
                 store.init();
                 initialized = true;
-                log.info("梦晶充值订单服务已就绪。");
+                log.info("梦晶充值订单服务已就绪，节点角色 " + role + "。");
             }
             long now = clock.getAsLong();
-            for (State state : List.of(State.CLAIMED, State.REVIEW)) {
-                for (Recharge r : store.due(state, now, 100)) {
-                    State result = store.reconcile(r, now);
-                    if (result == State.DELIVERED) tell(r, "充值成功，已到账 " + r.points() + " 梦晶。");
-                    else if (result != state) alert(r);
+            if (role == Role.HUB) {
+                for (State state : List.of(State.CLAIMED, State.REVIEW)) {
+                    for (Recharge r : store.due(state, now, 100)) {
+                        State result = store.reconcile(r, now);
+                        if (result != State.DELIVERED && result != state) alert(r);
+                    }
                 }
+                poll(now);
             }
-            poll(now);
             // 故障期间继续查单和对账。恢复时先用原幂等键重试，避免新请求抢在探测前落库。
             if (clock.getAsLong() >= resumeAt) {
-                var retrying = store.due(State.CREATING, clock.getAsLong(), 1);
-                if (!retrying.isEmpty()) create(retrying.getFirst());
+                var retrying = role == Role.HUB ? store.due(State.CREATING, clock.getAsLong(), 1) : List.<Recharge>of();
+                if (!retrying.isEmpty()) create(retrying.getFirst(), false);
                 else {
                     Request req = requests.poll();
                     if (req != null) handle(req);
@@ -79,15 +91,45 @@ final class RechargeService implements Runnable {
                 Request req;
                 while ((req = requests.poll()) != null)
                     game.message(req.player, "收银台暂时不可用，本次请求未受理，请稍后再试。", null);
-            } else if (clock.getAsLong() >= nextAudit) {
+            } else if (role == Role.HUB && clock.getAsLong() >= nextAudit) {
                 // 普通待支付订单和建单优先，巡检最多每分钟一批。
                 nextAudit = clock.getAsLong() + 60_000;
                 audit(clock.getAsLong());
             }
+            notifyOnline(clock.getAsLong());
         } catch (Exception e) {
             ready = false;
             // 不把网关响应体、SQL 参数、配置或异常文本写入日志。
             warn("订单任务暂时失败，稍后恢复", e);
+        }
+    }
+
+    /** 只给本机在线玩家取件，所有节点共用相同的投递路径。 */
+    private void notifyOnline(long now) throws SQLException {
+        if (now < nextNotice) return;
+        nextNotice = now + 3000;
+        List<UUID> online = game.online();
+        for (int i = 0; i < online.size(); i += 100) {
+            for (var notice : store.notices(online.subList(i, Math.min(i + 100, online.size())), now)) {
+                Recharge r = notice.order();
+                String text = switch (r.state()) {
+                    case DELIVERED -> "充值成功，已到账 " + r.points() + " 梦晶。";
+                    case CLOSED -> "订单已过期、关闭或退款，本单未发放梦晶。";
+                    case REVIEW, MANUAL -> notice.overflow() ? "充值将超过梦晶余额上限，暂未发放，请联系管理员复核。"
+                            : "订单待复核，请联系管理员，勿重复支付。";
+                    default -> throw new IllegalStateException();
+                };
+                long start = clock.getAsLong();
+                long until = start + 30_000;
+                if (!store.lease(r, start, until)) continue;
+                game.notice(r.player(), withNumber(r, text), until, () -> {
+                    try {
+                        store.acknowledge(r, until);
+                    } catch (SQLException e) {
+                        warn("充值通知回执失败", e);
+                    }
+                });
+            }
         }
     }
 
@@ -103,13 +145,11 @@ final class RechargeService implements Runnable {
                 case CREATING, PENDING -> {
                     if (r.cents() != req.cents) {
                         tell(r, "已有 " + Recharge.yuan(r.cents()) + " 元订单，请完成或等它到期后再下单。");
-                    } else if (r.state() == State.PENDING) {
-                        // 仅按原始幂等请求找回链接，不把收银台令牌写到数据库。
-                        create(r);
-                    } else if (r.failures() > 0) {
-                        tell(r, "原订单正在重试，请稍候，无需重复下单。");
+                    } else if (r.state() == State.CREATING && r.failures() > 0) {
+                        tell(r, "原订单正在重试，请稍后重新输入相同金额找回原链接。");
                     } else {
-                        create(r);
+                        // 仅按原始幂等请求找回链接，不把收银台令牌写到数据库。
+                        create(r, true);
                     }
                 }
                 case CLAIMED -> tell(r, "已确认付款，正在核对梦晶到账流水。");
@@ -121,7 +161,7 @@ final class RechargeService implements Runnable {
         }
     }
 
-    private void create(Recharge r) throws SQLException {
+    private void create(Recharge r, boolean requested) throws SQLException {
         try {
             var created = client.createOrder(r.request());
             long now = clock.getAsLong();
@@ -130,8 +170,13 @@ final class RechargeService implements Runnable {
                 else tell(r, "暂时无法获取原订单链接，请稍后重试。");
                 return;
             }
-            if (r.state() == State.CREATING && !store.bind(r, created, now)) return;
+            // 主城自动恢复与玩家请求可能同时返回。后台未抢到绑定就退出，玩家请求则复查绑定。
+            if (r.state() == State.CREATING && !store.bind(r, created, now) && !requested) return;
             if (created.getOrderStatus() == OrderStatus.PENDING && now < created.getExpiresAt()) {
+                if (!store.matchesPending(r, created)) {
+                    if (requested) tell(r, "订单状态已变更，暂时无法获取链接，请勿重复支付。");
+                    return;
+                }
                 game.message(r.player(), "订单 " + created.getMerchantOrderNo()
                         + "，面值 " + Recharge.yuan(r.cents()) + " 元，可得 " + r.points()
                         + " 梦晶。请在收银台选择渠道，按页面实付金额付款，切勿转发链接。", created.getCheckoutUrl());
@@ -151,7 +196,8 @@ final class RechargeService implements Runnable {
                 manual(r);
             } else {
                 retry(r);
-                if (r.failures() == 0) tell(r, "收银台暂时不可用，将自动恢复原订单，无需重复下单。");
+                // 主城重试成功时玩家可能在其他节点，需由本人按原金额找回链接。
+                if (r.failures() == 0) tell(r, "收银台暂时不可用，系统会自动重试。请稍后重新输入相同金额找回原链接。");
             }
         }
     }
@@ -224,10 +270,7 @@ final class RechargeService implements Runnable {
                         manual(r);
                     }
                 }
-                case CLOSED -> {
-                    if (store.change(r, State.CLOSED, time + OrderStore.AUDIT_INTERVAL, 0))
-                        tell(r, "订单已过期、关闭或退款，本单未发放梦晶。");
-                }
+                case CLOSED -> store.change(r, State.CLOSED, time + OrderStore.AUDIT_INTERVAL, 0);
                 case PENDING -> store.change(r, State.PENDING, time + 3000, 0);
                 default -> manual(r);
             }
@@ -261,9 +304,9 @@ final class RechargeService implements Runnable {
     }
 
     void overflow(Recharge r) {
+        if (role != Role.HUB) return;
         try {
-            if (store.overflow(r.id(), clock.getAsLong()))
-                tell(r, "充值将超过梦晶余额上限，暂未发放，请联系管理员复核。");
+            store.overflow(r.id(), clock.getAsLong());
         } catch (SQLException e) {
             // 即使此处数据库断开，持久化的 CLAIMED 仍会走常规复核流程。
             warn("余额超限订单暂未转入复核", e);
@@ -272,11 +315,14 @@ final class RechargeService implements Runnable {
 
     private void alert(Recharge r) {
         log.warning("请核对 easypay_recharge 记录 " + r.id() + "，系统不会重复发放。");
-        tell(r, "订单待复核，请联系管理员，勿重复支付。");
     }
 
     private void tell(Recharge r, String text) {
-        game.message(r.player(), text + (r.merchantNo() == null ? "" : " 订单号 " + r.merchantNo()), null);
+        game.message(r.player(), withNumber(r, text), null);
+    }
+
+    private String withNumber(Recharge r, String text) {
+        return text + (r.merchantNo() == null ? "" : " 订单号 " + r.merchantNo());
     }
 
     private void warn(String action, Exception e) {
